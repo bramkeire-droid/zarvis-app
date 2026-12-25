@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Zarvis praat</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0 auto; max-width: 40rem; padding: 1rem; background: #111; color: #eee; font: 1.1rem/1.4 system-ui, sans-serif; }
+  button, input { font: inherit; box-sizing: border-box; width: 100%; padding: .8rem; margin: .3rem 0; border-radius: .6rem; border: 1px solid #555; background: #222; color: inherit; }
+  button { cursor: pointer; }
+  #stop { background: #b3261e; border: 0; font-size: 2rem; font-weight: bold; min-height: 8rem; }
+  #fout { color: #ffb4ab; }
+  #vraag, #tijden { color: #aaa; }
+  #antwoord { white-space: pre-wrap; }
+  [hidden] { display: none; }
+</style>
+</head>
+<body>
+<form id="aanmelden" hidden>
+  <label>E-mail <input id="email" type="email" autocomplete="username" required></label>
+  <label>Wachtwoord <input id="wachtwoord" type="password" autocomplete="current-password" required></label>
+  <button>Aanmelden</button>
+</form>
+<main id="praat" hidden>
+  <button id="start" type="button">Start</button>
+  <button id="stop" type="button">STOP</button>
+</main>
+<p id="status" role="status"></p>
+<p id="fout" role="alert"></p>
+<p id="vraag"></p>
+<p id="antwoord" aria-live="polite"></p>
+<p id="tijden"></p>
+<script type="module">
+import { maakAanmelding, maakRoep, maakSpeler, maakGesprek, maakMeldMeting, leesStroom, GESTOPT } from './praat.js';
+
+const el = (id) => document.getElementById(id);
+const haal = (...a) => fetch(...a);
+const slot = navigator.locks ? (naam, f) => navigator.locks.request(naam, f) : undefined;
+const aanmelding = maakAanmelding({ haal, opslag: localStorage, slot });
+const roep = maakRoep({ haal, aanmelding });
+
+function toon(soort, tekst) {
+  el(soort).textContent = tekst;
+  if (soort === 'vraag') { el('antwoord').textContent = ''; el('fout').textContent = ''; }
+}
+
+// De metingen blijven alleen op dit toestel (tijdstip en seconden, geen vraag of antwoord).
+const METINGEN = 'kern.praat.metingen';
+const metingen = () => { try { return JSON.parse(localStorage.getItem(METINGEN)) ?? []; } catch { return []; } };
+function toonTijden() {
+  const l = metingen(), m = l.at(-1);
+  if (!m) return;
+  const g = l.map((x) => x.geluid_s).filter((x) => x !== null).sort((a, b) => a - b);
+  el('tijden').textContent = `Laatste vraag: antwoord op het scherm na ${m.feit_s} s, eerste geluid na ${m.geluid_s ?? '-'} s.`
+    + (g.length ? ` Eerste geluid over ${g.length} vragen: midden ${g[g.length >> 1]} s, ${g.filter((x) => x <= 6).length} binnen 6 s.` : '');
+}
+// ponytail: toestel uit de schermbreedte (pc of gsm); 'wagen' komt er als dat scherm er is.
+const meld = maakMeldMeting({ roep, toestel: () => (innerWidth <= 700 ? 'gsm' : 'pc') });
+const bewaar = (m) => { meld(m); localStorage.setItem(METINGEN, JSON.stringify([...metingen(), m].slice(-500))); toonTijden(); };
+
+let spreekBewijs;
+const audio = new Audio();
+const gesprek = maakGesprek({
+  hoofd: async (vraag, opEerste) => leesStroom(await roep('kern-hoofd', { vraag, stroom: true }), opEerste),
+  voorlees: async (tekst, signal) => (await roep('zarvis-stem', { actie: 'voorlees', tekst, spreek_bewijs: spreekBewijs }, signal)).blob(),
+  speel: maakSpeler(audio), toon, bewaar,
+});
+
+let oren = null; // { pc, micro }
+function sluit(reden) {
+  if (!oren) return;
+  const { pc, micro, scherm } = oren;
+  oren = null;
+  gesprek.stop();
+  micro?.getTracks().forEach((t) => t.stop());
+  pc?.close();
+  scherm?.release().catch(() => {});
+  el('start').textContent = 'Start';
+  toon('status', reden);
+}
+
+async function start() {
+  const eigen = (oren = {});
+  const nog = () => oren === eigen;
+  el('start').textContent = 'Microfoon uit';
+  toon('fout', '');
+  toon('status', 'Verbinden ...');
+  try {
+    let micro;
+    try {
+      micro = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+    } catch (f) {
+      throw new Error(f.name === 'NotAllowedError' ? 'Geen microfoon: de toestemming is geweigerd. Sta de microfoon toe bij het slotje naast het adres.'
+        : f.name === 'NotFoundError' ? 'Geen microfoon gevonden op dit toestel.' : `De microfoon ging niet open (${f.name}).`);
+    }
+    if (!nog()) return micro.getTracks().forEach((t) => t.stop());
+    eigen.micro = micro;
+    const j = await (await roep('zarvis-stem', { actie: 'gesprek', via_brein: true })).json();
+    if (!j.bewijs) throw new Error('De spraakdienst gaf geen toegangsbewijs.');
+    spreekBewijs = j.spreek_bewijs;
+    if (!nog()) return;
+    const pc = (eigen.pc = new RTCPeerConnection());
+    micro.getTracks().forEach((t) => pc.addTrack(t, micro));
+    const kanaal = pc.createDataChannel('oai-events');
+    kanaal.onopen = () => toon('status', 'Ik luister.');
+    kanaal.onmessage = (e) => { if (nog()) gesprek.gebeurtenis(JSON.parse(e.data)); };
+    kanaal.onclose = () => { if (nog()) sluit('De verbinding met de oren is weg. Tik op Start.'); };
+    pc.onconnectionstatechange = () => { if (nog() && pc.connectionState === 'failed') sluit('De verbinding met de oren is weg. Tik op Start.'); };
+    await pc.setLocalDescription(await pc.createOffer());
+    // Het kortlevende bewijs gaat alleen naar de host van OpenAI.
+    const r = await fetch('https://api.openai.com/v1/realtime/calls', {
+      method: 'POST', body: pc.localDescription.sdp, headers: { Authorization: `Bearer ${j.bewijs}`, 'Content-Type': 'application/sdp' },
+    });
+    if (!r.ok) throw new Error(`De verbinding met de spraakdienst werd geweigerd (${r.status}).`);
+    await pc.setRemoteDescription({ type: 'answer', sdp: await r.text() });
+    eigen.scherm = await navigator.wakeLock?.request('screen').catch(() => undefined);
+  } catch (f) {
+    if (!nog()) return;
+    sluit('');
+    toon('fout', f.message);
+    if (!aanmelding.aangemeld() || /aangemeld/.test(f.message)) scherm(false);
+  }
+}
+
+function scherm(aangemeld) {
+  el('aanmelden').hidden = aangemeld;
+  el('praat').hidden = !aangemeld;
+  if (!aangemeld) toon('status', 'Niet aangemeld.');
+}
+
+el('aanmelden').onsubmit = async (e) => {
+  e.preventDefault();
+  try {
+    await aanmelding.aanmelden(el('email').value, el('wachtwoord').value);
+    el('wachtwoord').value = '';
+    toon('fout', '');
+    toon('status', '');
+    scherm(true);
+  } catch (f) { toon('fout', f.message); }
+};
+el('start').onclick = () => (oren ? sluit('Microfoon uit.') : start());
+el('stop').onclick = () => { gesprek.stop(); toon('status', GESTOPT); };
+scherm(aanmelding.aangemeld());
+toonTijden();
+</script>
+</body>
+</html>
